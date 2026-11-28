@@ -1,0 +1,24 @@
+{
+  "tmux-notify": {
+    "enabled": true,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.local/share/agy-tmux/scripts/agy-hook-tmux.sh --event stop",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/share/agy-tmux/scripts/agy-hook-tmux.sh --event post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

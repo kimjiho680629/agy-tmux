@@ -1,0 +1,268 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# agy-tmux : Antigravity CLI (agy) 전용 tmux 워크스페이스 런처
+# 사용법:
+#   agy-tmux [옵션] [프로젝트 경로]
+#   agy-tmux list | kill <세션명>
+# ==============================================================================
+set -euo pipefail
+
+_resolve_self() {
+  local target="$1" dir link
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target" 2>/dev/null && return 0
+  fi
+  while [[ -L "$target" ]]; do
+    dir="$(cd -P "$(dirname "$target")" && pwd)"
+    link="$(readlink "$target")"
+    [[ "$link" == /* ]] && target="$link" || target="${dir}/${link}"
+  done
+  printf '%s/%s\n' "$(cd -P "$(dirname "$target")" && pwd)" "$(basename "$target")"
+}
+
+SOURCE_PATH="$(_resolve_self "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+TMUX_CONF="${AGY_TMUX_CONF:-${REPO_DIR}/tmux.conf}"
+
+LAYOUT="dev"
+SESSION_NAME=""
+TARGET_DIR="$(pwd)"
+DETACH=0
+YOLO=0
+CONTINUE_CONV=0
+MODEL=""
+MODE=""
+EXTRA_CMD=""
+SOCKET=""
+PASSTHROUGH_AGY_ARGS=()
+
+usage() {
+  cat <<'EOF'
+사용법:
+  agy-tmux [옵션] [디렉토리]
+  agy-tmux list
+  agy-tmux kill <세션명>
+
+옵션:
+  -l, --layout <dev|pair|single>  레이아웃 프리셋 (기본: dev)
+                                    dev    : 좌측 agy(58%) + 우상 셸 + 우하 git/로그
+                                    pair   : 좌상 메인 agy + 우상 보조 agy + 하단 셸 2개
+                                    single : 단일 전체화면 agy
+  -n, --name <세션명>             tmux 세션 이름 지정 (기본: 디렉토리명 기반)
+  -y, --yolo                      --dangerously-skip-permissions 로 실행 (a 래퍼 동일)
+  -c, --continue                  최근 대화 이어하기 (agy -c)
+  -m, --model <모델슬러그>        모델 고정 (예: gemini-4-neon-xhigh)
+      --mode <auto|plan|accept-edits> 실행 모드 지정
+  -d, --detach                    세션 생성 후 attach 하지 않고 백그라운드 유지
+  -L, --socket <소켓명>           격리된 tmux 소켓 이름 지정 (테스트/분리용)
+      --cmd <명령어>              agy 대신 실행할 사용자 정의 명령 (검증용)
+  -h, --help                      도움말 표시
+EOF
+}
+
+tmux_cmd() {
+  if [[ -n "$SOCKET" ]]; then
+    tmux -L "$SOCKET" "$@"
+  else
+    tmux "$@"
+  fi
+}
+
+exec_tmux() {
+  if [[ -n "$SOCKET" ]]; then
+    exec tmux -L "$SOCKET" "$@"
+  else
+    exec tmux "$@"
+  fi
+}
+
+sanitize_session_name() {
+  # tmux 세션 이름에서 문제되는 문자(., :)를 하이픈으로 치환
+  echo "$1" | tr '.:/ ' '----' | tr -cd '[:alnum:]_-'
+}
+
+# 서브커맨드 처리
+if [[ $# -gt 0 ]]; then
+  case "$1" in
+    list)
+      shift
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -L|--socket) SOCKET="$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      tmux_cmd list-sessions -F "#{session_name} | 창:#{session_windows} | 상태:#{?session_attached,연결됨,백그라운드} | 생성:#{t:session_created}" 2>/dev/null || echo "실행 중인 tmux 세션이 없습니다."
+      exit 0
+      ;;
+    kill)
+      shift
+      TARGET_KILL="${1:-}"
+      shift || true
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          -L|--socket) SOCKET="$2"; shift 2 ;;
+          *) shift ;;
+        esac
+      done
+      if [[ -z "$TARGET_KILL" ]]; then
+        echo "오류: 종료할 세션 이름을 지정하세요." >&2
+        exit 1
+      fi
+      tmux_cmd kill-session -t "$TARGET_KILL"
+      echo "세션 '${TARGET_KILL}'을(를) 종료했습니다."
+      exit 0
+      ;;
+  esac
+fi
+
+# 옵션 파싱
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -l|--layout) LAYOUT="$2"; shift 2 ;;
+    -n|--name) SESSION_NAME="$2"; shift 2 ;;
+    -y|--yolo) YOLO=1; shift ;;
+    -c|--continue) CONTINUE_CONV=1; shift ;;
+    -m|--model) MODEL="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    -d|--detach) DETACH=1; shift ;;
+    -L|--socket) SOCKET="$2"; shift 2 ;;
+    --cmd) EXTRA_CMD="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    --)
+      shift
+      PASSTHROUGH_AGY_ARGS+=("$@")
+      break
+      ;;
+    -*)
+      # 알 수 없는 플래그는 agy 추가 옵션으로 그대로 전달
+      PASSTHROUGH_AGY_ARGS+=("$1")
+      shift
+      ;;
+    *)
+      if [[ -d "$1" && "$TARGET_DIR" == "$(pwd)" ]]; then
+        TARGET_DIR="$1"
+      else
+        PASSTHROUGH_AGY_ARGS+=("$1")
+      fi
+      shift
+      ;;
+  esac
+done
+
+if [[ ! -d "$TARGET_DIR" ]]; then
+  echo "오류: 디렉토리가 존재하지 않습니다: $TARGET_DIR" >&2
+  exit 1
+fi
+TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+
+if [[ -z "$SESSION_NAME" ]]; then
+  BASE_NAME="$(basename "$TARGET_DIR")"
+  SESSION_NAME="agy-$(sanitize_session_name "$BASE_NAME")"
+else
+  SESSION_NAME="$(sanitize_session_name "$SESSION_NAME")"
+fi
+
+case "$LAYOUT" in
+  dev|pair|single) ;;
+  *)
+    echo "오류: 지원하지 않는 레이아웃입니다: $LAYOUT (dev|pair|single)" >&2
+    exit 1
+    ;;
+esac
+
+# 실행할 agy 명령 조합
+build_agy_cmd() {
+  if [[ -n "$EXTRA_CMD" ]]; then
+    echo "$EXTRA_CMD"
+    return
+  fi
+  local cmd="agy"
+  [[ -n "${AGY_DEFAULT_OPTS:-}" ]] && cmd+=" ${AGY_DEFAULT_OPTS}"
+  [[ "$YOLO" -eq 1 ]] && cmd+=" --dangerously-skip-permissions"
+  [[ "$CONTINUE_CONV" -eq 1 ]] && cmd+=" --continue"
+  [[ -n "$MODEL" ]] && cmd+=" --model $(printf '%q' "$MODEL")"
+  [[ -n "$MODE" ]] && cmd+=" --mode $(printf '%q' "$MODE")"
+  for a in "${PASSTHROUGH_AGY_ARGS[@]}"; do
+    cmd+=" $(printf '%q' "$a")"
+  done
+  echo "$cmd"
+}
+
+AGY_CMD="$(build_agy_cmd)"
+
+# 기존 세션이 이미 있으면 중복 생성하지 않고 재접속
+if tmux_cmd has-session -t "=${SESSION_NAME}" 2>/dev/null; then
+  if [[ "$DETACH" -eq 1 ]]; then
+    echo "EXISTING:${SESSION_NAME}"
+    exit 0
+  fi
+  if [[ -n "${TMUX:-}" && -z "$SOCKET" ]]; then
+    exec_tmux switch-client -t "=${SESSION_NAME}"
+  else
+    exec_tmux attach-session -t "=${SESSION_NAME}"
+  fi
+fi
+
+# 새 세션 생성 (tmux.conf 로드 포함)
+CONF_ARGS=()
+if [[ -f "$TMUX_CONF" ]]; then
+  CONF_ARGS=(-f "$TMUX_CONF")
+fi
+
+# 창 1 생성 (초기 크기 고정으로 detach 상태에서도 비율 분할 정확성 보장)
+tmux_cmd "${CONF_ARGS[@]}" new-session -d -s "$SESSION_NAME" -n "main" -c "$TARGET_DIR" -x 180 -y 50
+
+# base-index 설정과 무관하게 첫 패인 ID를 명시적으로 취득
+PANE_MAIN="$(tmux_cmd list-panes -t "=${SESSION_NAME}:main" -F "#{pane_id}" | head -n 1)"
+
+case "$LAYOUT" in
+  single)
+    tmux_cmd set-option -p -t "$PANE_MAIN" @agy_badge "🤖 MAIN"
+    tmux_cmd send-keys -t "$PANE_MAIN" "$AGY_CMD" C-m
+    ;;
+
+  dev)
+    # 우측 42% 분할: 개발 서버 / 테스트 실행 셸
+    PANE_SHELL="$(tmux_cmd split-window -h -p 42 -t "$PANE_MAIN" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+    # 우측 하단 35% 분할: Git 상태 / 모니터링 셸
+    PANE_GIT="$(tmux_cmd split-window -v -p 35 -t "$PANE_SHELL" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+
+    tmux_cmd set-option -p -t "$PANE_MAIN" @agy_badge "🤖 MAIN"
+    tmux_cmd set-option -p -t "$PANE_SHELL" @agy_badge "⚡ SHELL"
+    tmux_cmd set-option -p -t "$PANE_GIT" @agy_badge "📊 MONITOR"
+
+    tmux_cmd send-keys -t "$PANE_MAIN" "$AGY_CMD" C-m
+    tmux_cmd send-keys -t "$PANE_GIT" "git status -sb 2>/dev/null || ls -la" C-m
+    tmux_cmd select-pane -t "$PANE_MAIN"
+    ;;
+
+  pair)
+    # 4분할: 좌상 메인 agy, 우상 보조 agy, 좌하 테스트 셸, 우하 모니터 셸
+    PANE_SUB="$(tmux_cmd split-window -h -p 48 -t "$PANE_MAIN" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+    PANE_TEST="$(tmux_cmd split-window -v -p 30 -t "$PANE_MAIN" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+    PANE_MON="$(tmux_cmd split-window -v -p 30 -t "$PANE_SUB" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+
+    tmux_cmd set-option -p -t "$PANE_MAIN" @agy_badge "🤖 PLAN/MAIN"
+    tmux_cmd set-option -p -t "$PANE_SUB" @agy_badge "🔧 SUB/REVIEW"
+    tmux_cmd set-option -p -t "$PANE_TEST" @agy_badge "🧪 TEST"
+    tmux_cmd set-option -p -t "$PANE_MON" @agy_badge "📊 GIT/LOG"
+
+    tmux_cmd send-keys -t "$PANE_MAIN" "$AGY_CMD" C-m
+    tmux_cmd send-keys -t "$PANE_SUB" "$AGY_CMD" C-m
+    tmux_cmd send-keys -t "$PANE_MON" "git status -sb 2>/dev/null || ls -la" C-m
+    tmux_cmd select-pane -t "$PANE_MAIN"
+    ;;
+esac
+
+if [[ "$DETACH" -eq 1 ]]; then
+  echo "CREATED:${SESSION_NAME}"
+  exit 0
+fi
+
+if [[ -n "${TMUX:-}" && -z "$SOCKET" ]]; then
+  exec_tmux switch-client -t "=${SESSION_NAME}"
+else
+  exec_tmux attach-session -t "=${SESSION_NAME}"
+fi

@@ -1,0 +1,558 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# at : 가장 쉽고 편한 제미나이(agy) + tmux 원클릭 실행기 (agy 추가 옵션 자유 전달 지원)
+# ==============================================================================
+set -euo pipefail
+
+# 심볼릭 링크를 끝까지 추적하는 크로스 플랫폼 경로 해석 (macOS/Linux/WSL/MSYS2)
+_resolve_self() {
+  local target="$1" dir link
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target" 2>/dev/null && return 0
+  fi
+  while [[ -L "$target" ]]; do
+    dir="$(cd -P "$(dirname "$target")" && pwd)"
+    link="$(readlink "$target")"
+    [[ "$link" == /* ]] && target="$link" || target="${dir}/${link}"
+  done
+  printf '%s/%s\n' "$(cd -P "$(dirname "$target")" && pwd)" "$(basename "$target")"
+}
+
+SOURCE_PATH="$(_resolve_self "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "$SOURCE_PATH")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=../scripts/_agy-platform.sh
+[[ -f "${REPO_DIR}/scripts/_agy-platform.sh" ]] && source "${REPO_DIR}/scripts/_agy-platform.sh"
+TMUX_CONF="${AGY_TMUX_CONF:-${REPO_DIR}/tmux.conf}"
+
+SOCKET=""
+DETACH=0
+TEST_CMD=""
+DRY_PRINT_CMD=0
+
+# 1단계: at 내부 전용 옵션(-L, -d, --cmd, --dry-print-cmd)만 분리하고
+# '--' 뒤의 인자는 건드리지 않고 그대로 보존
+PASSTHROUGH=0
+POS_ARGS=()
+EXTRA_AGY_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  if [[ "$PASSTHROUGH" -eq 1 ]]; then
+    EXTRA_AGY_ARGS+=("$1")
+    shift
+    continue
+  fi
+  case "$1" in
+    --)
+      PASSTHROUGH=1
+      shift
+      ;;
+    -L|--socket)
+      SOCKET="$2"; shift 2
+      ;;
+    -d|--detach)
+      DETACH=1; shift
+      ;;
+    --cmd)
+      TEST_CMD="$2"; shift 2
+      ;;
+    --dry-print-cmd)
+      DRY_PRINT_CMD=1; shift
+      ;;
+    *)
+      POS_ARGS+=("$1"); shift
+      ;;
+  esac
+done
+
+tmux_cmd() {
+  if [[ -n "$SOCKET" ]]; then
+    tmux -L "$SOCKET" "$@"
+  else
+    tmux "$@"
+  fi
+}
+
+exec_tmux() {
+  if [[ -n "$SOCKET" ]]; then
+    exec tmux -L "$SOCKET" "$@"
+  else
+    exec tmux "$@"
+  fi
+}
+
+sanitize_name() {
+  echo "$1" | tr '.:/ ' '----' | tr -cd '[:alnum:]_-'
+}
+
+show_easy_help() {
+  local content
+  content="$(cat <<'EOF'
+========================================================================
+  🤖 제미나이(agy) + tmux 전체 사용법 · 퍼미션 옵션 · 단축키 도움말
+========================================================================
+
+[0] 단축키 누르는 요령 (가장 중요!)
+  • 'Ctrl+b 누르고 X' 라고 적힌 키는:
+    1) Ctrl 과 b 를 동시에 눌렀다가 "둘 다 손을 뗀 뒤"
+    2) 이어서 X 키를 한 번 누릅니다.
+  • 단축키가 헷갈릴 땐 언제든 [F1] 또는 화면 맨 아래 [☰ 메뉴] 클릭!
+
+------------------------------------------------------------------------
+[1] 시작·목록·종료 명령어 (어느 폴더에서나 입력 가능)
+------------------------------------------------------------------------
+  at [폴더] [agy옵션...]     현재(또는 지정) 폴더에서 [왼쪽 제미나이 | 오른쪽 터미널] 열기
+                             * 이미 켜둔 방이 있으면 그대로 이어서 들어갑니다!
+  at y [폴더] [agy옵션...]   기존 'a' 명령처럼 권한 묻지 않고 바로 실행 (자동승인)
+  at 2 [폴더] [agy옵션...]   제미나이 2개 나란히 + 아래 터미널 1개 모드로 열기
+  at 1 [폴더] [agy옵션...]   제미나이 1개 전체화면 집중 모드로 열기
+  at go (또는 at p)          프로젝트 목록(Gemini_Job 등)에서 골라 1초 만에 열기!
+  at save / at restore       PC 재부팅 대비 모든 작업실 저장 / 최근 대화 그대로 복원!
+  at usage                   제미나이 5시간/주간 사용량·리셋시각 상세 조회 및 새로고침!
+  at menu                    화살표로 고르는 한글 시작 메뉴 열기
+  at list                    현재 백그라운드에서 돌아가는 작업실 목록 보기
+  at stop [방이름]           작업실 완전히 끄기 (이름 생략 시 현재 폴더 방 종료)
+  at stop all                켜져 있는 모든 작업실 한꺼번에 끄기
+  at help                    이 도움말 다시 보기
+
+------------------------------------------------------------------------
+[2] agy 퍼미션 · 모델 · 추가 옵션 지정 방법 (자유 전달!)
+------------------------------------------------------------------------
+  at 뒤에 agy 옵션을 그대로 붙이거나, '--' 뒤에 원하는 옵션을 넣으면 됩니다.
+
+  • 자주 쓰는 퍼미션 / 안전 옵션:
+      at --dangerously-skip-permissions       모든 도구·명령·수정 자동 승인 (at y 동일)
+      at --mode auto                          안전한 작업은 자동, 위험 명령만 확인
+      at --mode accept-edits                  파일 수정 자동 승인, 터미널 명령은 확인
+      at --mode plan                          바로 수정 안 하고 먼저 분석·계획 수립
+      at --sandbox                            OS 샌드박스(격리) 안에서 명령 실행
+      at --mode auto --sandbox                자동 모드 + 샌드박스 동시 적용
+
+  • 자주 쓰는 대화 · 모델 · 작업 범위 옵션:
+      at -c                                   최근 대화 이어하기 (--continue)
+      at -r <대화ID>                          특정 대화 ID 이어하기 (--resume)
+      at --model gemini-4-neon-xhigh          특정 모델 고정 (목록: agy models)
+      at --effort high                        추론 깊이 지정 (low/medium/high/xhigh/max)
+      at --add-dir /다른/폴더                 다른 폴더도 작업 범위에 함께 추가
+      at --remote-control                     웹/모바일 원격 제어 켜고 시작
+      at -- -i "이 프로젝트 구조 설명해줘"    시작하자마자 첫 질문 던지고 대화 계속
+
+  • 조합 예시:
+      at y -c                                 자동승인 + 최근 대화 이어하기
+      at 2 --mode accept-edits --sandbox      제미나이 2개 모두 수정자동+샌드박스
+      at /경로 --dangerously-skip-permissions --model gemini-4-neon-high
+
+  • 매번 치기 귀찮다면 기본 옵션 고정 (~/.bashrc 에 한 줄 추가):
+      export AGY_DEFAULT_OPTS="--mode auto --sandbox"
+
+  * 참고: 이미 켜둔 방에 새 옵션을 적용하려면 'at stop' 후 다시 실행하거나,
+          제미나이 안에서 [Shift+Tab] 또는 '/permissions', '/config'로 즉시 변경하세요.
+
+------------------------------------------------------------------------
+[3] 가장 쉬운 조작법 (F1~F4 1타 키 · 단축키 암기 불필요!)
+------------------------------------------------------------------------
+  F1                       한글 통합 메뉴 열기 (또는 Ctrl+b m / 하단 [☰ 메뉴] 클릭)
+  F2                       현재 화면 에러를 제미나이에게 즉시 분석 (1타!)
+  F3                       왼쪽 제미나이 <-> 오른쪽 터미널 칸 이동 (1타!)
+  F4                       현재 칸 전체화면 확대 <-> 원복 토글 (1타! 헤더 [확대] 클릭도 가능)
+  마우스 왼쪽 클릭         왼쪽/오른쪽 칸 이동
+  마우스 휠                이전 출력 위로/아래로 스크롤
+  마우스 드래그            글자 선택 후 떼면 자동으로 클립보드 복사!
+  경계선 마우스 드래그     좌우/상하 칸 크기 조절
+
+------------------------------------------------------------------------
+[4] 제미나이(agy) 전용 단축키
+------------------------------------------------------------------------
+  F2  또는  Ctrl+b  E      현재 칸 최근 출력(에러 로그) 자동 분석 팝업
+  Ctrl+b  Q                현재 칸 화면을 보여주며 직접 질문 입력 팝업
+  Ctrl+b  P                현재 터미널 출력을 제미나이 입력창에 바로 첨부 + 이동!
+  Ctrl+b  !                승인대기(🔔) 또는 오류(❌) 제미나이로 즉시 자동 점프!
+  Ctrl+b  T                현재 칸 출력 실시간 파일 녹화 ON/OFF (~/agy-logs, 🔴REC)
+  Ctrl+b  U                제미나이 사용량(5시간/주간/리셋시각) 상세 조회 & 새로고침 팝업
+  Ctrl+b  A                오른쪽(45%)에 제미나이(agy) 칸 하나 더 분할
+  Ctrl+b  g                임시 플로팅 팝업으로 제미나이(agy) 열기
+  Ctrl+b  S                현재 칸 로그 저장 + '@파일경로' 클립보드 복사
+  Ctrl+b  W                켜둔 모든 방/칸 상태 미리보기 & 즉시 이동
+
+------------------------------------------------------------------------
+[5] tmux 창(탭)·칸(패인) 관리 단축키
+------------------------------------------------------------------------
+  Ctrl+b  d                잠깐 나가기 (작업은 뒤에서 계속 실행됨!)
+  Ctrl+b  z                현재 칸 전체화면 확대 / 다시 누르면 원복 (강추!)
+  Ctrl+b  o                다음 칸으로 번갈아 이동 (좌우 2칸일 때 제일 편함!)
+  Ctrl+b  ← / ↓ / ↑ / →    방향키 방향의 칸으로 이동
+  Ctrl+b  h / j / k / l    왼쪽 / 아래 / 위 / 오른쪽 칸으로 이동
+  Ctrl+b  q -> 숫자(1,2)   화면에 뜨는 번호 눌러 바로 이동
+  Ctrl+b  H / J / K / L    칸 크기 조절 (연속 입력 가능)
+  Ctrl+b  |                현재 칸을 좌우로 나누기 (현재 폴더 유지)
+  Ctrl+b  -                현재 칸을 상하로 나누기 (현재 폴더 유지)
+  Ctrl+b  x                현재 칸 닫기 (y 눌러 확인)
+  Ctrl+b  c                새 탭(창) 추가하기
+  Ctrl+b  n / p / 1~9 / w  다음 탭 / 이전 탭 / 번호 탭 / 탭 목록 이동
+  Ctrl+b  ,                현재 탭 이름 바꾸기
+  Ctrl+b  r                tmux 설정 파일 즉시 다시 불러오기
+
+------------------------------------------------------------------------
+[6] 스크롤 검색 및 복사 단축키 (키보드 방식)
+------------------------------------------------------------------------
+  Ctrl+b  [                스크롤/검색 모드 들어가기 (나갈 땐 q)
+    ├─ ↑ / ↓ / PgUp / PgDn   화면 위아래 이동
+    ├─ /검색어 (또는 ?검색어) 아래로 / 위로 글자 검색 (n 다음, N 이전)
+    └─ v (선택 시작) -> y    선택한 글자 클립보드 복사 (macOS/Windows/Linux 자동)
+
+------------------------------------------------------------------------
+[7] 제미나이(agy) 안에서 자주 쓰는 키 & 슬래시 명령
+------------------------------------------------------------------------
+  Shift+Enter / Ctrl+J     전송하지 않고 줄바꿈
+  Shift+Tab                실행 모드 즉시 전환 (default/accept-edits/auto/plan)
+  Esc  /  Ctrl+C           진행 중인 제미나이 작업 즉시 중단
+  Ctrl+V                   복사한 텍스트·에러 로그·이미지 붙여넣기
+  Ctrl+G                   외부 에디터(nvim/vim)로 긴 프롬프트 작성
+  Alt+J  /  Ctrl+K         대기 중인 서브에이전트로 점프 / 빠른 승인
+  /permissions             권한(퍼미션) 규칙 대화형 편집
+  /config                  설정 대화형 편집
+  /diff                    제미나이가 수정한 코드 변경점 보기
+  /compact                 대화가 길어졌을 때 요약해서 컨텍스트 정리
+  /rewind                  직전 단계로 대화·작업 되돌리기
+  /resume                  이전 대화 불러오기
+  /goal <목표>             목표 완료까지 자율 실행 (tmux 분리 유지와 최고 궁합!)
+  /swarm <작업>            여러 에이전트가 협업하는 스웜 모드 실행
+  /exit (또는 Ctrl+D 2회)  제미나이 종료
+
+------------------------------------------------------------------------
+[8] 화면 상단·하단 실시간 상태 배지 의미
+------------------------------------------------------------------------
+  🔄 작업중    제미나이가 생각하거나 응답 생성 중
+  ⚙️ 도구실행  명령어 실행·파일 수정 중
+  🔔 승인대기  사용자 승인이나 답변 기다리는 중 (백그라운드면 데스크톱 알림!)
+  ✅ 대기/완료 작업 완료 후 입력 대기 중
+  ❌ 오류      실행 오류 발생 (확인 필요)
+
+------------------------------------------------------------------------
+[9] 기타 고급 도구 & 관리 명령
+------------------------------------------------------------------------
+  • 고급 레이아웃 런처 (방 이름 직접 지정 등):
+      agy-tmux -n 내방이름 -l pair -y -c /경로 -- --sandbox
+  • Git 브랜치별 병렬 에이전트 (같은 프로젝트에서 충돌 없이 동시 작업):
+      agy-worktree create <작업명>   # 독립 worktree + 새 tmux 창 생성
+      agy-worktree list              # 생성된 worktree 목록 확인
+      agy-worktree clean <작업명>    # 창 + worktree + 브랜치 일괄 정리
+  • 설정/연동 전체 자동 검증:
+      ~/.local/share/agy-tmux/verify.sh
+  • 쉬운 안내서 / 전체 문서 위치:
+      ~/.local/share/agy-tmux/EASY_GUIDE.md
+      ~/.local/share/agy-tmux/README.md
+  • 설치 제거 (원래대로 되돌리기):
+      ~/.local/share/agy-tmux/install.sh --uninstall
+========================================================================
+EOF
+)"
+
+  if [[ -t 1 ]] && command -v less >/dev/null 2>&1; then
+    printf '%s\n' "$content" | less -R -X -F -P "도움말 (↑↓/휠 스크롤, /검색, q 닫기) "
+  else
+    printf '%s\n' "$content"
+  fi
+}
+
+open_outside_menu() {
+  if ! command -v fzf >/dev/null 2>&1; then
+    show_easy_help
+    exit 0
+  fi
+
+  local sessions
+  sessions="$(tmux_cmd list-sessions -F "📂 기존 방 들어가기: #{session_name} (창 #{session_windows}개)" 2>/dev/null || true)"
+
+  local choices
+  choices="$(cat <<EOF
+🚀 지금 폴더에서 시작하기 (기본 모드: 왼쪽 제미나이 | 오른쪽 터미널)
+⚡ 지금 폴더에서 자동승인 모드로 시작하기 (at y)
+🛡️ 지금 폴더에서 안전자동 모드로 시작하기 (at --mode auto --sandbox)
+⚙️ 지금 폴더에서 직접 agy 옵션 입력해 시작하기 (퍼미션·모델 등)
+🤖 지금 폴더에서 제미나이 2개 나란히 시작하기 (at 2)
+${sessions}
+🛑 지금 폴더 방 완전히 끄기 (at stop)
+📖 전체 단축키·옵션·사용법 도움말 보기 (at help)
+EOF
+)"
+  choices="$(grep -v '^$' <<<"$choices")"
+
+  local picked
+  picked="$(printf '%s\n' "$choices" | fzf --reverse --height=16 --border --header="제미나이(agy) + tmux 시작 메뉴 (↑↓ 이동, Enter 선택, Esc 취소)" || true)"
+  [[ -z "$picked" ]] && exit 0
+
+  case "$picked" in
+    "🚀"*) exec "$0" ;;
+    "⚡"*) exec "$0" y ;;
+    "🛡️"*) exec "$0" --mode auto --sandbox ;;
+    "⚙️"*)
+      read -r -p "추가할 agy 옵션 입력 (예: --dangerously-skip-permissions -c --model gemini-4-neon-high): " CUSTOM_OPTS || true
+      # shellcheck disable=SC2086
+      exec "$0" -- $CUSTOM_OPTS
+      ;;
+    "🤖"*) exec "$0" 2 ;;
+    "📂 기존 방 들어가기:"*)
+      local sname
+      sname="$(echo "$picked" | sed -E 's/^📂 기존 방 들어가기: ([^ ]+).*/\1/')"
+      if [[ -n "${TMUX:-}" && -z "$SOCKET" ]]; then
+        exec_tmux switch-client -t "=${sname}"
+      else
+        exec_tmux attach-session -t "=${sname}"
+      fi
+      ;;
+    "🛑"*) exec "$0" stop ;;
+    "📖"*) show_easy_help ;;
+  esac
+}
+
+CMD="${POS_ARGS[0]:-}"
+
+case "$CMD" in
+  help|-h|--help)
+    show_easy_help
+    exit 0
+    ;;
+  go|p|proj|project)
+    PROJ_ROOT="$(agy_default_projects_dir)"
+    [[ -d "$PROJ_ROOT" ]] || PROJ_ROOT="$HOME"
+
+    # 현재 실행 중인 방 목록 + 프로젝트 폴더 목록 생성
+    LIST_LINES=""
+    LIVE_SESS="$(tmux_cmd list-sessions -F "🟢 [실행중]	#{session_name}	SESSION:#{session_name}" 2>/dev/null || true)"
+    [[ -n "$LIVE_SESS" ]] && LIST_LINES+="${LIVE_SESS}"$'\n'
+    while IFS= read -r d; do
+      [[ -n "$d" ]] || continue
+      bname="$(basename "$d")"
+      LIST_LINES+="📁 [폴더]	${bname}	DIR:${d}"$'\n'
+    done < <(find "$PROJ_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name '.*' 2>/dev/null | sort)
+
+    if [[ "${POS_ARGS[1]:-}" == "--list-projects" ]]; then
+      printf '%s' "$LIST_LINES"
+      exit 0
+    fi
+
+    if ! command -v fzf >/dev/null 2>&1; then
+      printf '%s' "$LIST_LINES"
+      exit 0
+    fi
+
+    PICKED="$(printf '%s' "$LIST_LINES" | fzf \
+      --delimiter=$'\t' \
+      --with-nth=1,2 \
+      --reverse \
+      --border \
+      --header="프로젝트 순간이동 (${PROJ_ROOT}) | 글자 입력 후 Enter, Esc 취소" || true)"
+    [[ -z "$PICKED" ]] && exit 0
+
+    TARGET_SPEC="$(echo "$PICKED" | cut -f3)"
+    if [[ "$TARGET_SPEC" == SESSION:* ]]; then
+      SNAME="${TARGET_SPEC#SESSION:}"
+      if [[ -n "${TMUX:-}" && -z "$SOCKET" ]]; then
+        exec_tmux switch-client -t "=${SNAME}"
+      else
+        exec_tmux attach-session -t "=${SNAME}"
+      fi
+    else
+      DIR_PATH="${TARGET_SPEC#DIR:}"
+      exec "$0" "$DIR_PATH"
+    fi
+    ;;
+  save)
+    exec "${REPO_DIR}/scripts/agy-session-state.sh" save ${SOCKET:+-L "$SOCKET"} "${POS_ARGS[@]:1}" "${EXTRA_AGY_ARGS[@]}"
+    ;;
+  restore)
+    exec "${REPO_DIR}/scripts/agy-session-state.sh" restore ${SOCKET:+-L "$SOCKET"} "${POS_ARGS[@]:1}" "${EXTRA_AGY_ARGS[@]}"
+    ;;
+  usage|quota)
+    exec "${REPO_DIR}/scripts/agy-usage-status.sh" --detail ${SOCKET:+-L "$SOCKET"}
+    ;;
+  menu)
+    if [[ -n "${TMUX:-}" && -z "$SOCKET" ]]; then
+      exec "${REPO_DIR}/scripts/agy-menu.sh"
+    else
+      open_outside_menu
+    fi
+    exit 0
+    ;;
+  list|ls)
+    OUT="$(tmux_cmd list-sessions -F "• #{session_name}  (창 #{session_windows}개 | #{?session_attached,현재 보는 중,백그라운드 실행 중})" 2>/dev/null || true)"
+    if [[ -z "$OUT" ]]; then
+      echo "현재 켜져 있는 작업실(tmux 세션)이 없습니다. 'at'을 입력해 시작하세요."
+    else
+      echo "=== 현재 켜져 있는 제미나이 작업실 목록 ==="
+      echo "$OUT"
+    fi
+    exit 0
+    ;;
+  stop|kill)
+    TARGET="${POS_ARGS[1]:-}"
+    if [[ "$TARGET" == "all" ]]; then
+      tmux_cmd kill-server 2>/dev/null || true
+      echo "모든 작업실을 종료했습니다."
+      exit 0
+    fi
+    if [[ -z "$TARGET" ]]; then
+      TARGET="agy-$(sanitize_name "$(basename "$(pwd)")")"
+    fi
+    if tmux_cmd has-session -t "=${TARGET}" 2>/dev/null; then
+      tmux_cmd kill-session -t "=${TARGET}"
+      echo "작업실 '${TARGET}'을(를) 완전히 종료했습니다."
+    else
+      echo "종료할 작업실('${TARGET}')이 켜져 있지 않습니다."
+    fi
+    exit 0
+    ;;
+esac
+
+# 2단계: 모드(y/2/1), 대상 폴더, 그리고 나머지 모든 agy 옵션 파싱
+MODE="simple"
+YOLO=0
+TARGET_DIR="$(pwd)"
+IDX=0
+TOTAL="${#POS_ARGS[@]}"
+
+# 첫 인자가 모드/단축키인지 확인 (y / 2 / 1 등, 단 'y'와 '2' 조합도 유연하게 처리)
+while [[ "$IDX" -lt "$TOTAL" ]]; do
+  tok="${POS_ARGS[$IDX]}"
+  case "$tok" in
+    y|yolo|-y)
+      YOLO=1
+      IDX=$((IDX + 1))
+      ;;
+    2|pair)
+      MODE="pair"
+      IDX=$((IDX + 1))
+      ;;
+    1|single)
+      MODE="single"
+      IDX=$((IDX + 1))
+      ;;
+    -*)
+      # '-'로 시작하는 모든 옵션부터는 전부 agy 옵션으로 그대로 전달!
+      break
+      ;;
+    *)
+      if [[ -d "$tok" ]]; then
+        TARGET_DIR="$tok"
+        IDX=$((IDX + 1))
+        break
+      else
+        echo "알 수 없는 명령 또는 존재하지 않는 폴더입니다: $tok" >&2
+        echo "agy 옵션을 넘기려면 '-'로 시작하는 플래그나 '--' 뒤에 입력하세요. (도움말: at help)" >&2
+        exit 1
+      fi
+      ;;
+  esac
+done
+
+# 남은 위치 인자들은 전부 agy 추가 옵션으로 선행 결합
+TAIL_AGY_ARGS=()
+while [[ "$IDX" -lt "$TOTAL" ]]; do
+  TAIL_AGY_ARGS+=("${POS_ARGS[$IDX]}")
+  IDX=$((IDX + 1))
+done
+ALL_AGY_ARGS=("${TAIL_AGY_ARGS[@]}" "${EXTRA_AGY_ARGS[@]}")
+
+if [[ ! -d "$TARGET_DIR" ]]; then
+  echo "오류: 폴더가 존재하지 않습니다: $TARGET_DIR" >&2
+  exit 1
+fi
+TARGET_DIR="$(cd "$TARGET_DIR" && pwd)"
+SESSION_NAME="agy-$(sanitize_name "$(basename "$TARGET_DIR")")"
+
+# 최종 agy 실행 명령 문자열 안전 조합
+build_agy_cmd() {
+  if [[ -n "$TEST_CMD" ]]; then
+    printf '%s' "$TEST_CMD"
+    return
+  fi
+
+  local cmd="agy"
+  # 환경변수 기본 옵션(AGY_DEFAULT_OPTS) 지원
+  if [[ -n "${AGY_DEFAULT_OPTS:-}" ]]; then
+    cmd+=" ${AGY_DEFAULT_OPTS}"
+  fi
+  # 'at y' 사용 시 중복 방지 체크 후 --dangerously-skip-permissions 추가
+  if [[ "$YOLO" -eq 1 ]]; then
+    local has_yolo=0
+    for a in "${ALL_AGY_ARGS[@]}"; do
+      [[ "$a" == "--dangerously-skip-permissions" ]] && has_yolo=1
+    done
+    [[ "$has_yolo" -eq 0 ]] && cmd+=" --dangerously-skip-permissions"
+  fi
+  for a in "${ALL_AGY_ARGS[@]}"; do
+    cmd+=" $(printf '%q' "$a")"
+  done
+  printf '%s' "$cmd"
+}
+
+AGY_CMD="$(build_agy_cmd)"
+
+if [[ "$DRY_PRINT_CMD" -eq 1 ]]; then
+  printf '%s\n' "$AGY_CMD"
+  exit 0
+fi
+
+# 이미 켜둔 방이 있으면 그대로 이어서 들어가기 (새 옵션을 줬다면 안내 표시)
+if tmux_cmd has-session -t "=${SESSION_NAME}" 2>/dev/null; then
+  if [[ "$YOLO" -eq 1 || "${#ALL_AGY_ARGS[@]}" -gt 0 ]]; then
+    tmux_cmd display-message -t "=${SESSION_NAME}" "이미 켜진 방에 복귀했습니다. 새 옵션을 적용하려면 'at stop' 후 다시 실행하세요." >/dev/null 2>&1 || true
+  fi
+  if [[ "$DETACH" -eq 1 ]]; then
+    echo "EXISTING:${SESSION_NAME}"
+    exit 0
+  fi
+  if [[ -n "${TMUX:-}" && -z "$SOCKET" ]]; then
+    exec_tmux switch-client -t "=${SESSION_NAME}"
+  else
+    exec_tmux attach-session -t "=${SESSION_NAME}"
+  fi
+fi
+
+CONF_ARGS=()
+[[ -f "$TMUX_CONF" ]] && CONF_ARGS=(-f "$TMUX_CONF")
+
+tmux_cmd "${CONF_ARGS[@]}" new-session -d -s "$SESSION_NAME" -n "작업실" -c "$TARGET_DIR" -x 180 -y 50
+PANE_LEFT="$(tmux_cmd list-panes -t "=${SESSION_NAME}:작업실" -F "#{pane_id}" | head -n 1)"
+
+case "$MODE" in
+  single)
+    tmux_cmd set-option -p -t "$PANE_LEFT" @agy_badge "🤖 제미나이"
+    tmux_cmd send-keys -t "$PANE_LEFT" "$AGY_CMD" C-m
+    ;;
+
+  simple)
+    PANE_RIGHT="$(tmux_cmd split-window -h -p 38 -t "$PANE_LEFT" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+    tmux_cmd set-option -p -t "$PANE_LEFT" @agy_badge "🤖 제미나이"
+    tmux_cmd set-option -p -t "$PANE_RIGHT" @agy_badge "💻 내 터미널"
+
+    SAFE_SHOW_CMD="${AGY_CMD//\'/\'\\\'\'}"
+    tmux_cmd send-keys -t "$PANE_LEFT" "$AGY_CMD" C-m
+    tmux_cmd send-keys -t "$PANE_RIGHT" "clear; echo '=== 오른쪽 일반 터미널입니다 ==='; echo '• 실행된 제미나이 명령: ${SAFE_SHOW_CMD}'; echo '• 에러가 나면 [F2] 또는 [F1 -> 1번]으로 제미나이에게 바로 물어보세요.'; echo '• 한글 메뉴: [F1] 또는 [Ctrl+b 누르고 m] 또는 맨 아래 [메뉴] 클릭'" C-m
+    tmux_cmd select-pane -t "$PANE_LEFT"
+    ;;
+
+  pair)
+    PANE_RIGHT="$(tmux_cmd split-window -h -p 50 -t "$PANE_LEFT" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+    PANE_BOT="$(tmux_cmd split-window -v -p 28 -t "$PANE_RIGHT" -c "$TARGET_DIR" -P -F "#{pane_id}")"
+    tmux_cmd set-option -p -t "$PANE_LEFT" @agy_badge "🤖 제미나이 1"
+    tmux_cmd set-option -p -t "$PANE_RIGHT" @agy_badge "🤖 제미나이 2"
+    tmux_cmd set-option -p -t "$PANE_BOT" @agy_badge "💻 내 터미널"
+
+    tmux_cmd send-keys -t "$PANE_LEFT" "$AGY_CMD" C-m
+    tmux_cmd send-keys -t "$PANE_RIGHT" "$AGY_CMD" C-m
+    tmux_cmd select-pane -t "$PANE_LEFT"
+    ;;
+esac
+
+if [[ "$DETACH" -eq 1 ]]; then
+  echo "CREATED:${SESSION_NAME}"
+  exit 0
+fi
+
+if [[ -n "${TMUX:-}" && -z "$SOCKET" ]]; then
+  exec_tmux switch-client -t "=${SESSION_NAME}"
+else
+  exec_tmux attach-session -t "=${SESSION_NAME}"
+fi

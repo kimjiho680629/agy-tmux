@@ -1,0 +1,9 @@
+{
+  "altScreenMode": "never",
+  "clearScrollbackOnResize": false,
+  "notifications": true,
+  "title": {
+    "type": "command",
+    "command": "~/.local/share/agy-tmux/scripts/agy-title-tmux.sh"
+  }
+}

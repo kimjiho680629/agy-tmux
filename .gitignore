@@ -1,0 +1,10 @@
+# 임시·백업·로그 파일
+*.bak_*
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+__pycache__/
+.agy-worktrees/
+snapshot.json
+state.json
