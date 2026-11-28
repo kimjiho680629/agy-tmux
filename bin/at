@@ -359,10 +359,18 @@ case "$CMD" in
     fi
     ;;
   save)
-    exec "${REPO_DIR}/scripts/agy-session-state.sh" save ${SOCKET:+-L "$SOCKET"} "${POS_ARGS[@]:1}" "${EXTRA_AGY_ARGS[@]}"
+    _sub_args=()
+    [[ -n "$SOCKET" ]] && _sub_args+=(-L "$SOCKET")
+    [[ "${#POS_ARGS[@]}" -gt 1 ]] && _sub_args+=("${POS_ARGS[@]:1}")
+    [[ "${#EXTRA_AGY_ARGS[@]}" -gt 0 ]] && _sub_args+=("${EXTRA_AGY_ARGS[@]}")
+    exec "${REPO_DIR}/scripts/agy-session-state.sh" save ${_sub_args[@]+"${_sub_args[@]}"}
     ;;
   restore)
-    exec "${REPO_DIR}/scripts/agy-session-state.sh" restore ${SOCKET:+-L "$SOCKET"} "${POS_ARGS[@]:1}" "${EXTRA_AGY_ARGS[@]}"
+    _sub_args=()
+    [[ -n "$SOCKET" ]] && _sub_args+=(-L "$SOCKET")
+    [[ "${#POS_ARGS[@]}" -gt 1 ]] && _sub_args+=("${POS_ARGS[@]:1}")
+    [[ "${#EXTRA_AGY_ARGS[@]}" -gt 0 ]] && _sub_args+=("${EXTRA_AGY_ARGS[@]}")
+    exec "${REPO_DIR}/scripts/agy-session-state.sh" restore ${_sub_args[@]+"${_sub_args[@]}"}
     ;;
   usage|quota)
     exec "${REPO_DIR}/scripts/agy-usage-status.sh" --detail ${SOCKET:+-L "$SOCKET"}
@@ -452,7 +460,7 @@ while [[ "$IDX" -lt "$TOTAL" ]]; do
   TAIL_AGY_ARGS+=("${POS_ARGS[$IDX]}")
   IDX=$((IDX + 1))
 done
-ALL_AGY_ARGS=("${TAIL_AGY_ARGS[@]}" "${EXTRA_AGY_ARGS[@]}")
+ALL_AGY_ARGS=(${TAIL_AGY_ARGS[@]+"${TAIL_AGY_ARGS[@]}"} ${EXTRA_AGY_ARGS[@]+"${EXTRA_AGY_ARGS[@]}"})
 
 if [[ ! -d "$TARGET_DIR" ]]; then
   echo "오류: 폴더가 존재하지 않습니다: $TARGET_DIR" >&2
@@ -476,14 +484,18 @@ build_agy_cmd() {
   # 'at y' 사용 시 중복 방지 체크 후 --dangerously-skip-permissions 추가
   if [[ "$YOLO" -eq 1 ]]; then
     local has_yolo=0
-    for a in "${ALL_AGY_ARGS[@]}"; do
-      [[ "$a" == "--dangerously-skip-permissions" ]] && has_yolo=1
-    done
+    if [[ "${#ALL_AGY_ARGS[@]}" -gt 0 ]]; then
+      for a in "${ALL_AGY_ARGS[@]}"; do
+        [[ "$a" == "--dangerously-skip-permissions" ]] && has_yolo=1
+      done
+    fi
     [[ "$has_yolo" -eq 0 ]] && cmd+=" --dangerously-skip-permissions"
   fi
-  for a in "${ALL_AGY_ARGS[@]}"; do
-    cmd+=" $(printf '%q' "$a")"
-  done
+  if [[ "${#ALL_AGY_ARGS[@]}" -gt 0 ]]; then
+    for a in "${ALL_AGY_ARGS[@]}"; do
+      cmd+=" $(printf '%q' "$a")"
+    done
+  fi
   printf '%s' "$cmd"
 }
 
@@ -513,7 +525,7 @@ fi
 CONF_ARGS=()
 [[ -f "$TMUX_CONF" ]] && CONF_ARGS=(-f "$TMUX_CONF")
 
-tmux_cmd "${CONF_ARGS[@]}" new-session -d -s "$SESSION_NAME" -n "작업실" -c "$TARGET_DIR" -x 180 -y 50
+tmux_cmd ${CONF_ARGS[@]+"${CONF_ARGS[@]}"} new-session -d -s "$SESSION_NAME" -n "작업실" -c "$TARGET_DIR" -x 180 -y 50
 PANE_LEFT="$(tmux_cmd list-panes -t "=${SESSION_NAME}:작업실" -F "#{pane_id}" | head -n 1)"
 
 case "$MODE" in

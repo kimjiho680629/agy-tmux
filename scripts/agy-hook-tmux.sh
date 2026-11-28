@@ -65,7 +65,7 @@ case "$EVENT" in
     ERR_MSG="${FIELDS[2]:-}"
     PROJECT="${FIELDS[3]:-workspace}"
 
-    if [[ "$REASON" == "error" || -n "$ERR_MSG" ]]; then
+    if [[ "$REASON" == "error" || "$REASON" == "ERROR" || -n "$ERR_MSG" ]]; then
       notify_tmux "❌ 오류" "❌ agy 종료(오류): ${PROJECT}" "${ERR_MSG:-실행 오류 발생}"
     elif [[ "$FULLY_IDLE" == "true" ]]; then
       notify_tmux "✅ 완료" "✅ agy 작업 완료: ${PROJECT}" "종료 사유: ${REASON}"

@@ -122,8 +122,10 @@ fi
 ln -sfn "${SHARE_LINK}/tmux.conf" "$TMUX_DST"
 echo "연결 완료: $TMUX_DST -> ${SHARE_LINK}/tmux.conf"
 
-if [[ -e "$HOME/.tmux.conf" && ! -L "$HOME/.tmux.conf" ]]; then
-  echo "주의: $HOME/.tmux.conf 가 존재합니다. tmux는 ~/.tmux.conf를 우선 읽으므로 충돌 시 정리하거나 ~/.config/tmux/tmux.conf를 source하세요."
+if [[ -e "$HOME/.tmux.conf" || -L "$HOME/.tmux.conf" ]]; then
+  if [[ "$(agy_resolve_path "$HOME/.tmux.conf" 2>/dev/null || echo "")" != "$(agy_resolve_path "$TMUX_DST" 2>/dev/null || echo "")" ]]; then
+    echo "주의: $HOME/.tmux.conf 가 존재합니다. tmux는 ~/.tmux.conf를 우선 읽으므로 충돌 시 정리하거나 ~/.config/tmux/tmux.conf를 source하세요."
+  fi
 fi
 
 # 4. ~/.local/bin 명령 링크

@@ -104,8 +104,8 @@ OUT_DEV="$("${REPO_DIR}/bin/agy-tmux" -L "$SOCK" -d -l dev -n test-dev --cmd "sl
 OUT_DUP="$("${REPO_DIR}/bin/agy-tmux" -L "$SOCK" -d -l dev -n test-dev --cmd "sleep 30" "$REPO_DIR")"
 OUT_PAIR="$("${REPO_DIR}/bin/agy-tmux" -L "$SOCK" -d -l pair -n test-pair --cmd "sleep 30" "$REPO_DIR")"
 
-DEV_PANES="$(tmux -L "$SOCK" list-panes -t '=test-dev:main' | wc -l)"
-PAIR_PANES="$(tmux -L "$SOCK" list-panes -t '=test-pair:main' | wc -l)"
+DEV_PANES="$(tmux -L "$SOCK" list-panes -t '=test-dev:main' | wc -l | tr -d ' ')"
+PAIR_PANES="$(tmux -L "$SOCK" list-panes -t '=test-pair:main' | wc -l | tr -d ' ')"
 DEV_BADGES="$(tmux -L "$SOCK" list-panes -t '=test-dev:main' -F '#{@agy_badge}' | tr '\n' ',')"
 
 assert_eq "dev 생성" "CREATED:test-dev" "$OUT_DEV" || T2_OK=0
@@ -133,22 +133,23 @@ tmux -L "$SOCK" send-keys -t "$TUI_PANE" "AGY_TMUX_SOCKET='${SOCK}' AGY_TMUX_NO_
 
 TUI_READY=0
 TUI_CAPTURE=""
-for _ in $(seq 1 20); do
+for _ in $(seq 1 30); do
   sleep 0.5
+  _cur_cmd="$(tmux -L "$SOCK" display-message -p -t "$TUI_PANE" '#{pane_current_command}' || true)"
   TUI_CAPTURE="$(tmux -L "$SOCK" capture-pane -p -t "$TUI_PANE" || true)"
-  if grep -qE "Antigravity|Gemini|auto|Ctrl|Shift|/|›|>" <<<"$TUI_CAPTURE"; then
+  if [[ "$_cur_cmd" == "agy" ]] && grep -qE "Antigravity|Gemini|auto|Ctrl|Shift|/|›|>" <<<"$TUI_CAPTURE"; then
     TUI_READY=1
     break
   fi
 done
 
 PANE_CMD="$(tmux -L "$SOCK" display-message -p -t "$TUI_PANE" '#{pane_current_command}')"
-LIVE_BADGE="$(tmux -L "$SOCK" display-message -p -t "$TUI_PANE" '#{@agy_badge}')"
 # 리사이즈 테스트 (좌우 분할 후 닫기로 패인 크기 변동 유발)
 TEMP_SPLIT="$(tmux -L "$SOCK" split-window -h -p 35 -t "$TUI_PANE" -c "$REPO_DIR" -P -F '#{pane_id}')"
 sleep 1
 tmux -L "$SOCK" kill-pane -t "$TEMP_SPLIT"
 sleep 0.5
+LIVE_BADGE="$(tmux -L "$SOCK" display-message -p -t "$TUI_PANE" '#{@agy_badge}')"
 PANE_CMD_AFTER="$(tmux -L "$SOCK" display-message -p -t "$TUI_PANE" '#{pane_current_command}')"
 TUI_CAPTURE_AFTER="$(tmux -L "$SOCK" capture-pane -p -t "$TUI_PANE" || true)"
 
@@ -395,7 +396,7 @@ AT_DIR="${TMP_ROOT}/easy-proj"
 mkdir -p "$AT_DIR"
 AT_OUT1="$("${REPO_DIR}/bin/at" -L "$SOCK" -d --cmd "sleep 20" "$AT_DIR")"
 AT_OUT2="$("${REPO_DIR}/bin/at" -L "$SOCK" -d --cmd "sleep 20" "$AT_DIR")"
-AT_PANES="$(tmux -L "$SOCK" list-panes -t '=agy-easy-proj:작업실' | wc -l)"
+AT_PANES="$(tmux -L "$SOCK" list-panes -t '=agy-easy-proj:작업실' | wc -l | tr -d ' ')"
 AT_LIST="$("${REPO_DIR}/bin/at" -L "$SOCK" list)"
 
 assert_eq "at 생성" "CREATED:agy-easy-proj" "$AT_OUT1" || T10_OK=0
@@ -408,7 +409,7 @@ AT_PANE1="$(tmux -L "$SOCK" list-panes -t '=agy-easy-proj:작업실' -F '#{pane_
 MENU_LIST="$("${REPO_DIR}/scripts/agy-menu.sh" -L "$SOCK" --target "$AT_PANE1" --list-only)"
 grep -Fq "에러 해결" <<<"$MENU_LIST" || { echo "  한글 메뉴 목록 누락" >&2; T10_OK=0; }
 "${REPO_DIR}/scripts/agy-menu.sh" -L "$SOCK" --target "$AT_PANE1" --run split-shell >/dev/null || T10_OK=0
-AT_PANES_AFTER="$(tmux -L "$SOCK" list-panes -t '=agy-easy-proj:작업실' | wc -l)"
+AT_PANES_AFTER="$(tmux -L "$SOCK" list-panes -t '=agy-easy-proj:작업실' | wc -l | tr -d ' ')"
 assert_eq "메뉴 터미널 추가" "3" "$AT_PANES_AFTER" || T10_OK=0
 
 # 실제 PTY로 '-d' 없이 at 실행 -> attach-session 실제 클라이언트 연결 및 Ctrl+b d detach 검증
@@ -421,27 +422,40 @@ master, slave = pty.openpty()
 # 터미널 크기 설정 (140x40)
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
 env = os.environ.copy()
-env["TERM"] = "xterm-kitty"
+has_kitty = subprocess.run(["infocmp", "xterm-kitty"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+env["TERM"] = "xterm-kitty" if has_kitty else "xterm-256color"
 env.pop("TMUX", None)
+
+def make_ctty():
+    os.setsid()
+    try:
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    except OSError:
+        pass
 
 proc = subprocess.Popen(
     ["at", "-L", sock, "--cmd", "sleep 20", target_dir],
-    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True,
+    preexec_fn=make_ctty
 )
 os.close(slave)
 
 attached = False
 for _ in range(20):
     time.sleep(0.25)
-    # 출력 버퍼 드레인
+    # 출력 버퍼 드레인 (macOS PTY EOF는 OSError 대신 b"" 반환하므로 반드시 break)
     while select.select([master], [], [], 0)[0]:
         try:
-            os.read(master, 4096)
+            data = os.read(master, 4096)
+            if not data:
+                break
         except OSError:
             break
     out = subprocess.run(["tmux", "-L", sock, "list-clients"], capture_output=True, text=True)
     if "agy-easy-proj" in out.stdout:
         attached = True
+        break
+    if proc.poll() is not None:
         break
 
 if not attached:
@@ -458,7 +472,9 @@ for _ in range(20):
         break
     while select.select([master], [], [], 0.05)[0]:
         try:
-            os.read(master, 4096)
+            data = os.read(master, 4096)
+            if not data:
+                break
         except OSError:
             break
     time.sleep(0.1)
@@ -583,7 +599,7 @@ sleep 0.3
 # 복원 실행 (검증 시 실제 agy 대신 echo 마커로 복원 커맨드 실행 여부 확인)
 AGY_TMUX_STATE_FILE="$SNAP_FILE" "${REPO_DIR}/scripts/agy-session-state.sh" restore -L "$SNAP_SOCK" --test-agy-cmd "echo RESTORED_AGY_CONTINUE" >/dev/null || T13_OK=0
 sleep 0.5
-REST_PANES="$(tmux -L "$SNAP_SOCK" list-panes -t '=agy-snap-proj:작업실' -F '#{pane_id}' | wc -l || echo 0)"
+REST_PANES="$(tmux -L "$SNAP_SOCK" list-panes -t '=agy-snap-proj:작업실' -F '#{pane_id}' | wc -l | tr -d ' ' || echo 0)"
 REST_P0="$(tmux -L "$SNAP_SOCK" list-panes -t '=agy-snap-proj:작업실' -F '#{pane_id}' | head -n 1)"
 REST_CAP="$(tmux -L "$SNAP_SOCK" capture-pane -p -t "$REST_P0" || true)"
 tmux -L "$SNAP_SOCK" kill-server >/dev/null 2>&1 || true

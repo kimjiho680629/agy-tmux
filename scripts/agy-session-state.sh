@@ -111,7 +111,7 @@ case "$ACTION" in
         [[ -d "$P0_PATH" ]] || P0_PATH="$HOME"
 
         if [[ "$FIRST_WIN" -eq 1 ]]; then
-          tmux_cmd "${CONF_ARGS[@]}" new-session -d -s "$SNAME" -n "$WNAME" -c "$P0_PATH" -x 180 -y 50
+          tmux_cmd ${CONF_ARGS[@]+"${CONF_ARGS[@]}"} new-session -d -s "$SNAME" -n "$WNAME" -c "$P0_PATH" -x 180 -y 50
           FIRST_WIN=0
         else
           tmux_cmd new-window -d -t "=${SNAME}" -n "$WNAME" -c "$P0_PATH"

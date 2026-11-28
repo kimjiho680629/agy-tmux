@@ -184,9 +184,11 @@ build_agy_cmd() {
   [[ "$CONTINUE_CONV" -eq 1 ]] && cmd+=" --continue"
   [[ -n "$MODEL" ]] && cmd+=" --model $(printf '%q' "$MODEL")"
   [[ -n "$MODE" ]] && cmd+=" --mode $(printf '%q' "$MODE")"
-  for a in "${PASSTHROUGH_AGY_ARGS[@]}"; do
-    cmd+=" $(printf '%q' "$a")"
-  done
+  if [[ "${#PASSTHROUGH_AGY_ARGS[@]}" -gt 0 ]]; then
+    for a in "${PASSTHROUGH_AGY_ARGS[@]}"; do
+      cmd+=" $(printf '%q' "$a")"
+    done
+  fi
   echo "$cmd"
 }
 
@@ -212,7 +214,7 @@ if [[ -f "$TMUX_CONF" ]]; then
 fi
 
 # 창 1 생성 (초기 크기 고정으로 detach 상태에서도 비율 분할 정확성 보장)
-tmux_cmd "${CONF_ARGS[@]}" new-session -d -s "$SESSION_NAME" -n "main" -c "$TARGET_DIR" -x 180 -y 50
+tmux_cmd ${CONF_ARGS[@]+"${CONF_ARGS[@]}"} new-session -d -s "$SESSION_NAME" -n "main" -c "$TARGET_DIR" -x 180 -y 50
 
 # base-index 설정과 무관하게 첫 패인 ID를 명시적으로 취득
 PANE_MAIN="$(tmux_cmd list-panes -t "=${SESSION_NAME}:main" -F "#{pane_id}" | head -n 1)"

@@ -10,7 +10,7 @@ source "${_SELF_DIR}/_agy-platform.sh"
 SOURCE_PATH="$(agy_resolve_path "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SOURCE_PATH")/.." && pwd)"
 SOCKET="${AGY_TMUX_SOCKET:-}"
-TARGET_PANE="${1:-}"
+TARGET_PANE=""
 LIST_ONLY=0
 RUN_ACTION=""
 
